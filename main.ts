@@ -2,10 +2,11 @@
 //
 // Idea: most new curves die, a few catch a wave of fresh buyers and run toward
 // completion (real reserves ~85 SOL). We cannot tell in advance which, so we
-// probe only curves that already show broad, buy-dominated flow, then pyramid
-// into the ones that keep rising (the per-batch cap is 1% of real reserves, so
-// scaling in over many batches is the only way to build size), and we leave
-// fast when flow flips or price falls from its peak. Paper money only; the
+// probe only curves that already show broad, buy-dominated flow, then
+// accumulate over the next 150 seconds (the per-batch cap is 1% of real
+// reserves, so repeated small buys are the only way to build size near the
+// entry price; chasing later adds at +40% tested far worse on the dev
+// window), and we leave fast when flow flips or price falls from its peak. Paper money only; the
 // harness owns execution, fees and flattening.
 //
 // The final window is six hours, so the bot paces itself against elapsed
@@ -19,31 +20,31 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = 1_000_000_000;
 
 // ---- entry filters (normal regime) ----
-const MIN_REAL = 4 * SOL;          // curve has attracted real money
-const MAX_REAL = 42 * SOL;         // still room to completion (~85)
-const MIN_TRADES = 25;
-const MIN_BUYERS = 16;
-const MAX_AGE_SEC = 2_700;         // 45 min: fresh waves only
+const MIN_REAL = 7 * SOL;          // curve has attracted real money
+const MAX_REAL = 38 * SOL;         // still room to completion (~85)
+const MIN_TRADES = 20;
+const MIN_BUYERS = 18;
+const MAX_AGE_SEC = 1_800;         // 45 min: fresh waves only
 const FLOW_WINDOW = 90;            // seconds of flow we judge
-const MIN_BUY_VOL = 0.9 * SOL;     // buy volume inside the window
-const MIN_FLOW_RATIO = 1.9;        // buy vol / (sell vol + epsilon)
-const MIN_MOMENTUM = 0.06;         // price up at least 6% over the window
+const MIN_BUY_VOL = 0.8 * SOL;     // buy volume inside the window
+const MIN_FLOW_RATIO = 1.8;        // buy vol / (sell vol + epsilon)
+const MIN_MOMENTUM = 0.04;         // price up at least 6% over the window
 const MAX_MOMENTUM = 1.6;          // not already vertical in 90s
 
 // ---- sizing ----
-const PROBE_MAX = 0.30 * SOL;      // first buy (also capped by 1% of real)
-const ADD_MAX = 0.45 * SOL;        // each pyramid add
-const POSITION_MAX_COST = 2.1 * SOL;
-const ADD_PRICE_STEP = 0.10;       // add after +10% since last buy
-const ADD_COOLDOWN_SEC = 25;
-const MAX_ADDS = 8;
+const PROBE_MAX = 0.40 * SOL;      // first buy (also capped by 1% of real)
+const ADD_MAX = 0.40 * SOL;        // each pyramid add
+const POSITION_MAX_COST = 0.9 * SOL;
+const ADD_PRICE_STEP = -0.05;       // accumulate unless price slipped 5% since last buy
+const ADD_COOLDOWN_SEC = 6;
+const MAX_ADDS = 6;
 
 // ---- exits ----
-const TRAIL_DROP = 0.26;           // sell if price falls 26% from peak
-const TRAIL_ARM = 0.18;            // trailing only once up 18% from entry
-const HARD_STOP = 0.34;            // sell if down 34% from entry price
-const TAKE_PROFIT = 1.55;          // sell if up 155% (near completion math)
-const TIME_STOP_SEC = 2_400;       // 40 min without progress -> leave
+const TRAIL_DROP = 0.15;           // sell if price falls 15% from peak
+const TRAIL_ARM = 0.10;            // trailing only once up 10% from entry
+const HARD_STOP = 0.18;            // sell if down 18% from entry price
+const TAKE_PROFIT = 2.20;          // sell if up 220% (past completion math)
+const TIME_STOP_SEC = 1_500;       // 40 min without progress -> leave
 const FLOW_FLIP_RATIO = 0.32;      // 45s buy/sell below this -> leave
 
 // ---- pacing for a 6h window ----
@@ -178,13 +179,13 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
       && price < meta.peakPrice * 0.92;
     const reason =
       elapsed >= CLOSE_ALL_AFTER ? 'close-all'
-      : real >= 74 * SOL ? 'near-complete'
+      : real >= 78 * SOL ? 'near-complete'
       : price >= meta.entryPrice * (1 + TAKE_PROFIT) ? 'take-profit'
       : price <= meta.entryPrice * (1 - HARD_STOP) ? 'hard-stop'
       : meta.peakPrice >= meta.entryPrice * (1 + TRAIL_ARM)
           && price <= meta.peakPrice * (1 - TRAIL_DROP) ? 'trailing'
       : flip && price < meta.entryPrice * 1.25 ? 'flow-flip'
-      : nowBt - meta.entryBt >= TIME_STOP_SEC && price < meta.entryPrice * 1.12 ? 'time-stop'
+      : (nowBt - meta.entryBt >= 720 && price < meta.entryPrice * 1.08) || (nowBt - meta.entryBt >= TIME_STOP_SEC && price < meta.entryPrice * 1.30) ? 'time-stop'
       : null;
     if (reason) {
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 3_500 });
@@ -201,16 +202,18 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const t = tracks.get(mint);
     if (!meta || !t || pendingBuy.has(mint) || pendingSell.has(mint)) continue;
     if (orders.some((o) => o.mint === mint)) continue;
+    if (nowBt - meta.entryBt > 150) continue; // accumulate only in the first 150s
     if (meta.adds >= MAX_ADDS || Number(pos.cost_lamports) >= POSITION_MAX_COST) continue;
     if (elapsed >= NO_NEW_AFTER) continue;
     if (nowBt - meta.lastBuyBt < ADD_COOLDOWN_SEC) continue;
+    if (t.lastPrice < meta.entryPrice * 0.85) continue;
     if (t.lastPrice < meta.lastBuyPrice * (1 + ADD_PRICE_STEP)) continue;
     const f = flow(t, 60);
     if (f.buy < 1.3 * f.sell) continue;
     const cap = Number(state.maxBuyLamports(mint));
     const amount = Math.min(cap, ADD_MAX, POSITION_MAX_COST - Number(pos.cost_lamports));
     if (amount < 0.02 * SOL || free < amount + txFee) continue;
-    orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount)), max_slippage_bps: 2_500 });
+    orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount)), max_slippage_bps: 4_000 });
     meta.adds++;
     meta.lastBuyPrice = t.lastPrice;
     meta.lastBuyBt = nowBt;
@@ -264,7 +267,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
       const cap = Number(state.maxBuyLamports(c.mint));
       const amount = Math.min(cap, PROBE_MAX);
       if (amount < 0.015 * SOL || free < amount + txFee) continue;
-      orders.push({ side: 'buy', mint: c.mint, quote_lamports: BigInt(Math.floor(amount)), max_slippage_bps: 2_500 });
+      orders.push({ side: 'buy', mint: c.mint, quote_lamports: BigInt(Math.floor(amount)), max_slippage_bps: 4_000 });
       held.set(c.mint, {
         entryPrice: c.price, peakPrice: c.price, entryBt: nowBt,
         adds: 0, lastBuyPrice: c.price, lastBuyBt: nowBt,
